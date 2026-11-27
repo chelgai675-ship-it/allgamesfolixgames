@@ -6,6 +6,7 @@ local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local Lighting = game:GetService("Lighting")
+local SoundService = game:GetService("SoundService")
 local LocalPlayer = Players.LocalPlayer
 local Camera = workspace.CurrentCamera
 
@@ -52,6 +53,8 @@ local lockFov = true
 local forcedFov = 70
 local speedEnabled = false
 local speedValue = 16
+local noFallEnabled = false
+local noFallMaxDownSpeed = 35 -- локальный предел скорости падения
 
 -- ИСПРАВЛЕННЫЙ БЕСКОНЕЧНЫЙ ПРЫЖОК
 local infJumpEnabled = false
@@ -73,14 +76,40 @@ local Window = Rayfield:CreateWindow({
    LoadingTitle = "Загрузка...",
    LoadingSubtitle = "by AI",
    ShowText = "free decay", 
-   Theme = "Default",
-   ToggleUIKeybind = "K", 
+   Theme = "Ocean",
    ConfigurationSaving = { Enabled = false }
 })
 
+-- Звук запуска в стиле Windows 10 (мелодия Vista/Windows 7)
+local startupSound = Instance.new("Sound")
+startupSound.Name = "DecayWindowsStartup"
+startupSound.SoundId = "rbxassetid://80994273424452"
+startupSound.Volume = 0.55
+startupSound.Looped = false
+startupSound.Parent = SoundService
+task.spawn(function()
+    pcall(function()
+        startupSound:Play()
+    end)
+    startupSound.Ended:Connect(function()
+        startupSound:Destroy()
+    end)
+    task.delay(12, function()
+        if startupSound and startupSound.Parent then
+            startupSound:Destroy()
+        end
+    end)
+end)
+
 -- ==================== ВКЛАДКИ ====================
 local TabAim = Window:CreateTab("Aimbot", 4483362458)
-TabAim:CreateToggle({Name = "Включить Aimbot (ПКМ)", CurrentValue = false, Flag = "AimToggle", Callback = function(v) aimbotEnabled = v if not v then aimButtonHeld = false; lockedAimTarget = nil end end})
+TabAim:CreateToggle({Name = "Включить Aimbot (ПКМ)", CurrentValue = false, Flag = "AimToggle", Callback = function(v)
+    aimbotEnabled = v
+    if not v then
+        aimButtonHeld = false
+        lockedAimTarget = nil
+    end
+end})
 TabAim:CreateToggle({Name = "Игнорировать Друзей", CurrentValue = true, Flag = "IgnoreFriends", Callback = function(v) ignoreFriends = v end})
 TabAim:CreateSlider({Name = "Плавность", Range = {1, 20}, Increment = 1, Suffix = "", CurrentValue = 1, Flag = "AimSmooth", Callback = function(v) aimSmoothness = v end})
 TabAim:CreateSlider({Name = "Размер FOV", Range = {50, 600}, Increment = 10, Suffix = " studs", CurrentValue = 150, Flag = "AimFOV", Callback = function(v) aimFov = v end})
@@ -126,17 +155,38 @@ TabEsp:CreateToggle({Name = "Блокировать сброс FOV", CurrentValu
 local TabMove = Window:CreateTab("Движение", 4483362458)
 TabMove:CreateSlider({Name = "Скорость", Range = {16, 200}, Increment = 1, Suffix = " studs/s", CurrentValue = 16, Flag = "SpeedValue", Callback = function(v) speedValue = v end})
 TabMove:CreateToggle({Name = "Включить скорость", CurrentValue = false, Flag = "SpeedToggle", Callback = function(v) speedEnabled = v end})
+TabMove:CreateToggle({Name = "NoFall", CurrentValue = false, Flag = "NoFallToggle", Callback = function(v) noFallEnabled = v end})
 
 -- НОВАЯ ФИЧА: ПРЫЖОК-ПАРЕНИЕ
 TabMove:CreateToggle({Name = "Бесконечный прыжок (Зажми Пробел)", CurrentValue = false, Flag = "InfJumpToggle", Callback = function(v) infJumpEnabled = v end})
 TabMove:CreateSlider({Name = "Сила подъема", Range = {10, 150}, Increment = 5, Suffix = "", CurrentValue = 50, Flag = "JumpForce", Callback = function(v) jumpForce = v end})
 
 local TabCam = Window:CreateTab("Камера", 4483362458)
-TabCam:CreateToggle({Name = "Третье лицо (Без зажатий)", CurrentValue = false, Flag = "ThirdPersonToggle", Callback = function(v) thirdPersonEnabled = v end})
-TabCam:CreateSlider({Name = "Дистанция 3-го лица", Range = {5, 25}, Increment = 0.5, Suffix = " studs", CurrentValue = 12.5, Flag = "ThirdPersonZoom", Callback = function(v) tpDistance = v end})
+local thirdPersonToggle
+thirdPersonToggle = TabCam:CreateToggle({Name = "Третье лицо (V)", CurrentValue = false, Flag = "ThirdPersonToggle", Callback = function(v)
+    thirdPersonEnabled = v
+    if not freecamEnabled then
+        LocalPlayer.CameraMode = Enum.CameraMode.Classic
+        if v then
+            LocalPlayer.CameraMinZoomDistance = tpDistance
+            LocalPlayer.CameraMaxZoomDistance = tpDistance
+        else
+            LocalPlayer.CameraMinZoomDistance = 0.5
+            LocalPlayer.CameraMaxZoomDistance = 128
+            UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+        end
+    end
+end})
+TabCam:CreateSlider({Name = "Дистанция 3-го лица", Range = {5, 25}, Increment = 0.5, Suffix = " studs", CurrentValue = 12.5, Flag = "ThirdPersonZoom", Callback = function(v)
+    tpDistance = v
+    if thirdPersonEnabled and not freecamEnabled then
+        LocalPlayer.CameraMinZoomDistance = v
+        LocalPlayer.CameraMaxZoomDistance = v
+    end
+end})
 
 local freecamToggle
-freecamToggle = TabCam:CreateToggle({Name = "Freecam (Свободная камера)", CurrentValue = false, Flag = "FreecamToggle", Callback = function(v) 
+freecamToggle = TabCam:CreateToggle({Name = "Freecam / Камера (B)", CurrentValue = false, Flag = "FreecamToggle", Callback = function(v)
     freecamEnabled = v
     if freecamEnabled then
         freecamCFrame = Camera.CFrame
@@ -145,11 +195,16 @@ freecamToggle = TabCam:CreateToggle({Name = "Freecam (Свободная кам�
         local char = LocalPlayer.Character
         if char then Camera.CameraSubject = char:FindFirstChild("Humanoid") end
         UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+        if thirdPersonEnabled then
+            LocalPlayer.CameraMode = Enum.CameraMode.Classic
+            LocalPlayer.CameraMinZoomDistance = tpDistance
+            LocalPlayer.CameraMaxZoomDistance = tpDistance
+        end
     end
 end})
 TabCam:CreateSlider({Name = "Скорость полета", Range = {10, 300}, Increment = 5, Suffix = "", CurrentValue = 100, Flag = "FreecamSpeed", Callback = function(v) freecamSpeed = v end})
 TabCam:CreateSlider({Name = "Чувствительность", Range = {0.001, 0.01}, Increment = 0.001, Suffix = "", CurrentValue = 0.005, Flag = "FreecamSens", Callback = function(v) freecamSensitivity = v end})
-TabCam:CreateLabel("Клавиша [ B ] тоже переключает Freecam")
+TabCam:CreateLabel("Мобильная версия интерфейса DECAY")
 
 -- ==================== ВИЗУАЛ ====================
 task.spawn(function()
@@ -227,23 +282,20 @@ Camera:GetPropertyChangedSignal("FieldOfView"):Connect(function() if lockFov and
 LocalPlayer:GetPropertyChangedSignal("CameraMode"):Connect(function() if thirdPersonEnabled and not freecamEnabled then LocalPlayer.CameraMode = Enum.CameraMode.Classic end end)
 LocalPlayer:GetPropertyChangedSignal("CameraMaxZoomDistance"):Connect(function() if thirdPersonEnabled and not freecamEnabled then LocalPlayer.CameraMaxZoomDistance = tpDistance LocalPlayer.CameraMinZoomDistance = tpDistance end end)
 
--- ==================== ПЕРЕКЛЮЧЕНИЕ FREECAM (КЛАВИША B) ====================
-local function ToggleFreecamBind()
-    freecamEnabled = not freecamEnabled
-    if freecamEnabled then
-        freecamCFrame = Camera.CFrame
-    else
-        Camera.CameraType = Enum.CameraType.Custom
-        local char = LocalPlayer.Character
-        if char then Camera.CameraSubject = char:FindFirstChild("Humanoid") end
-        UserInputService.MouseBehavior = Enum.MouseBehavior.Default
-    end
-    if freecamToggle then freecamToggle:Set(freecamEnabled) end
-end
+-- Горячие клавиши: V — третье лицо, B — Freecam.
+UserInputService.InputBegan:Connect(function(input, processed)
+    if processed then return end
+    if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
 
-UserInputService.InputBegan:Connect(function(input, gameProcessed)
-    if gameProcessed then return end
-    if input.KeyCode == Enum.KeyCode.B then ToggleFreecamBind() end
+    if input.KeyCode == Enum.KeyCode.V then
+        if thirdPersonToggle then
+            thirdPersonToggle:Set(not thirdPersonEnabled)
+        end
+    elseif input.KeyCode == Enum.KeyCode.B then
+        if freecamToggle then
+            freecamToggle:Set(not freecamEnabled)
+        end
+    end
 end)
 
 -- Прыжок срабатывает один раз на каждое нажатие/запрос прыжка, а не каждый кадр.
@@ -266,6 +318,25 @@ RunService.RenderStepped:Connect(function(dt)
         local char = LocalPlayer.Character
         local hum = char and char:FindFirstChildOfClass("Humanoid")
         if hum and hum.WalkSpeed ~= speedValue then hum.WalkSpeed = speedValue end
+    end
+
+    -- NoFall: ограничивает скорость снижения персонажа, когда он в воздухе.
+    -- Это локальная защита; серверная система урона игры может её не учитывать.
+    if noFallEnabled and not freecamEnabled then
+        local character = LocalPlayer.Character
+        local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+        local root = character and character:FindFirstChild("HumanoidRootPart")
+        if humanoid and root and humanoid.Health > 0
+            and humanoid.FloorMaterial == Enum.Material.Air then
+            local velocity = root.AssemblyLinearVelocity
+            if velocity.Y < -noFallMaxDownSpeed then
+                root.AssemblyLinearVelocity = Vector3.new(
+                    velocity.X,
+                    -noFallMaxDownSpeed,
+                    velocity.Z
+                )
+            end
+        end
     end
 
     -- FREECAM
@@ -304,7 +375,6 @@ RunService.RenderStepped:Connect(function(dt)
             LocalPlayer.CameraMode = Enum.CameraMode.Classic
             LocalPlayer.CameraMaxZoomDistance = tpDistance
             LocalPlayer.CameraMinZoomDistance = tpDistance
-            UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter
         end
     end
 end)
