@@ -75,6 +75,67 @@ local freecamSpeed = 100
 local freecamSensitivity = 0.005
 local freecamCFrame = nil
 
+-- Фиксирует персонажа на месте, пока свободная камера активна.
+-- Исходные параметры сохраняются и восстанавливаются при выключении Freecam.
+local freecamSavedMovement = nil
+local freecamFrozenCharacter = nil
+
+local function freezeCharacterForFreecam()
+    local character = LocalPlayer.Character
+    if not character then return end
+
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    local root = character:FindFirstChild("HumanoidRootPart")
+    if not humanoid or not root then return end
+
+    -- После респавна сохраняем состояние нового персонажа отдельно.
+    if freecamFrozenCharacter ~= character then
+        freecamFrozenCharacter = character
+        freecamSavedMovement = {
+            Character = character,
+            Humanoid = humanoid,
+            Root = root,
+            WalkSpeed = humanoid.WalkSpeed,
+            JumpPower = humanoid.JumpPower,
+            JumpHeight = humanoid.JumpHeight,
+            AutoRotate = humanoid.AutoRotate,
+            RootAnchored = root.Anchored
+        }
+    end
+
+    humanoid.WalkSpeed = 0
+    humanoid.JumpPower = 0
+    humanoid.JumpHeight = 0
+    humanoid.AutoRotate = false
+    root.AssemblyLinearVelocity = Vector3.zero
+    root.AssemblyAngularVelocity = Vector3.zero
+    root.Anchored = true
+end
+
+local function restoreCharacterAfterFreecam()
+    local saved = freecamSavedMovement
+    if saved then
+        local humanoid = saved.Humanoid
+        local root = saved.Root
+
+        if root and root.Parent then
+            root.Anchored = saved.RootAnchored
+            root.AssemblyLinearVelocity = Vector3.zero
+            root.AssemblyAngularVelocity = Vector3.zero
+        end
+
+        if humanoid and humanoid.Parent then
+            humanoid.WalkSpeed = saved.WalkSpeed
+            humanoid.JumpPower = saved.JumpPower
+            humanoid.JumpHeight = saved.JumpHeight
+            humanoid.AutoRotate = saved.AutoRotate
+        end
+    end
+
+    freecamSavedMovement = nil
+    freecamFrozenCharacter = nil
+end
+
 -- ==================== TRIGGER BOT ====================
 local triggerBotEnabled = false
 local triggerBotWallCheck = true
@@ -113,6 +174,48 @@ task.spawn(function()
     if beeMusicEnabled then
         beeMusic.Looped = true
         beeMusic:Play()
+    end
+end)
+
+-- ==================== ЛОКАЛЬНЫЙ ЗВУК РЯДОМ ПРИ СМЕРТИ ИГРОКА ====================
+-- Звук создаётся в SoundService на клиенте: другие игроки его не слышат.
+local nearbyDeathSoundEnabled = true
+local nearbyDeathSoundRadius = 500 -- Roblox studs
+local nearbyDeathSoundReady = false
+
+-- Удаляем звук от предыдущего запуска скрипта, если он остался.
+local previousNearbyDeathSound = SoundService:FindFirstChild("DecayNearbyPlayerDeathSound")
+if previousNearbyDeathSound then
+    previousNearbyDeathSound:Destroy()
+end
+
+local nearbyDeathSound = Instance.new("Sound")
+nearbyDeathSound.Name = "DecayNearbyPlayerDeathSound"
+nearbyDeathSound.Looped = false
+nearbyDeathSound.Volume = 2
+nearbyDeathSound.Parent = SoundService
+
+task.spawn(function()
+    local rawAudioUrl = "https://www.myinstants.com/media/sounds/na-koleni-na-koleni.mp3"
+    local audioFile = "decay_nearby_death_na_koleni.mp3"
+
+    if not (getcustomasset and writefile and isfile) then
+        warn("[DECAY] Для локального MP3 нужны getcustomasset, writefile и isfile.")
+        return
+    end
+
+    local okAudio, err = pcall(function()
+        if not isfile(audioFile) then
+            local audioData = game:HttpGet(rawAudioUrl)
+            assert(type(audioData) == "string" and #audioData > 1000, "MP3 download returned no audio data")
+            writefile(audioFile, audioData)
+        end
+        nearbyDeathSound.SoundId = getcustomasset(audioFile)
+        nearbyDeathSoundReady = true
+    end)
+
+    if not okAudio then
+        warn("[DECAY] Не удалось загрузить звук смерти: " .. tostring(err))
     end
 end)
 
@@ -269,10 +372,12 @@ freecamToggle = TabCam:CreateToggle({Name = "Freecam / Камера (B)", Curren
     freecamEnabled = v
     if freecamEnabled then
         freecamCFrame = Camera.CFrame
+        freezeCharacterForFreecam()
     else
+        restoreCharacterAfterFreecam()
         Camera.CameraType = Enum.CameraType.Custom
         local char = LocalPlayer.Character
-        if char then Camera.CameraSubject = char:FindFirstChild("Humanoid") end
+        if char then Camera.CameraSubject = char:FindFirstChildOfClass("Humanoid") end
         if thirdPersonEnabled then
             LocalPlayer.CameraMode = Enum.CameraMode.Classic
             LocalPlayer.CameraMinZoomDistance = tpDistance
@@ -300,6 +405,12 @@ TabBee:CreateToggle({Name = "🐝 Включить песню БЕЗ КОНЦА"
 end})
 TabBee:CreateSlider({Name = "Громкость песни", Range = {0, 5}, Increment = 0.1, Suffix = "", CurrentValue = 3, Flag = "BeeVol", Callback = function(v)
     beeMusic.Volume = v
+end})
+TabBee:CreateToggle({Name = "Звук при смерти игрока рядом (до 500 м)", CurrentValue = true, Flag = "NearbyDeathSoundToggle", Callback = function(v)
+    nearbyDeathSoundEnabled = v
+end})
+TabBee:CreateSlider({Name = "Громкость звука смерти", Range = {0, 5}, Increment = 0.1, Suffix = "", CurrentValue = 2, Flag = "NearbyDeathSoundVolume", Callback = function(v)
+    nearbyDeathSound.Volume = v
 end})
 
 -- ==================== ВИЗУАЛ ====================
@@ -339,6 +450,74 @@ local function isTeammate(player)
     if not player or player == LocalPlayer then return false end
     return player.Team ~= nil and LocalPlayer.Team ~= nil and player.Team == LocalPlayer.Team
 end
+
+-- Следим за смертью других игроков. Проверяется расстояние в момент смерти.
+-- Все соединения предыдущего запуска отключаются, чтобы звук не дублировался.
+local deathWatchConnections = {}
+if getgenv()._DecayDeathWatchConnections then
+    for _, connection in ipairs(getgenv()._DecayDeathWatchConnections) do
+        pcall(function() connection:Disconnect() end)
+    end
+end
+getgenv()._DecayDeathWatchConnections = deathWatchConnections
+
+local watchedDeathHumanoids = setmetatable({}, {__mode = "k"})
+
+local function getCharacterRoot(character)
+    if not character then return nil end
+    return character:FindFirstChild("HumanoidRootPart")
+        or character:FindFirstChild("Head")
+        or character.PrimaryPart
+end
+
+local function watchPlayerCharacterDeath(player, character)
+    if not player or player == LocalPlayer or not character then return end
+
+    task.spawn(function()
+        local humanoid = character:FindFirstChildOfClass("Humanoid")
+            or character:WaitForChild("Humanoid", 10)
+        if not humanoid or watchedDeathHumanoids[humanoid] then return end
+        watchedDeathHumanoids[humanoid] = true
+
+        local connection = humanoid.Died:Connect(function()
+            if not nearbyDeathSoundEnabled or not nearbyDeathSoundReady then return end
+
+            local deadRoot = getCharacterRoot(character)
+            local myCharacter = LocalPlayer.Character
+            local myRoot = getCharacterRoot(myCharacter)
+            if not deadRoot or not myRoot then return end
+
+            local distance = (deadRoot.Position - myRoot.Position).Magnitude
+            if distance <= nearbyDeathSoundRadius then
+                pcall(function()
+                    nearbyDeathSound:Stop()
+                    nearbyDeathSound.TimePosition = 0
+                    nearbyDeathSound:Play()
+                end)
+            end
+        end)
+        table.insert(deathWatchConnections, connection)
+    end)
+end
+
+local function watchPlayerDeath(player)
+    if not player or player == LocalPlayer then return end
+
+    if player.Character then
+        watchPlayerCharacterDeath(player, player.Character)
+    end
+
+    local connection = player.CharacterAdded:Connect(function(character)
+        watchPlayerCharacterDeath(player, character)
+    end)
+    table.insert(deathWatchConnections, connection)
+end
+
+for _, player in ipairs(Players:GetPlayers()) do
+    watchPlayerDeath(player)
+end
+
+table.insert(deathWatchConnections, Players.PlayerAdded:Connect(watchPlayerDeath))
 
 -- Создаёт табличку прямо на Head. Так она гарантированно привязана
 -- к голове персонажа и может быть пересоздана при смене персонажа.
@@ -532,6 +711,8 @@ RunService.RenderStepped:Connect(function(dt)
     end
 
     if freecamEnabled then
+        -- Повторная фиксация нужна, если во время Freecam персонаж респавнится.
+        freezeCharacterForFreecam()
         Camera.CameraType = Enum.CameraType.Scriptable
         Camera.CameraSubject = nil
         local mouseDelta = UserInputService:GetMouseDelta()
