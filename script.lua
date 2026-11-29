@@ -34,7 +34,14 @@ local lootHighlights = {}
 -- Настройки
 local aimbotEnabled = false
 local lockedAimTarget = nil
-local aimButtonHeld = false
+local aimButtonHeld = false -- удержание ПКМ на ПК
+local mobileAimOptionEnabled = false
+local mobileAimActive = false
+local mobileAimHasBeenUsed = false
+local isFriend, isTeammate
+local mobileAimTarget = nil
+local mobileAimGui = nil
+local mobileAimButton = nil
 local aimSmoothness = 1
 local aimFov = 150
 local espPlayers = true
@@ -177,6 +184,52 @@ task.spawn(function()
     end
 end)
 
+-- ==================== ЛОКАЛЬНЫЙ ФОНК MUTILATOR ====================
+-- MP3 загружается на клиент и воспроизводится локально через SoundService.
+-- Другим игрокам этот звук не реплицируется.
+local fonkMusicEnabled = false
+local fonkSoundReady = false
+local previousFonkMusic = SoundService:FindFirstChild("DecayMutilatorFonk")
+if previousFonkMusic then
+    previousFonkMusic:Destroy()
+end
+
+local fonkMusic = Instance.new("Sound")
+fonkMusic.Name = "DecayMutilatorFonk"
+fonkMusic.Looped = true
+fonkMusic.Volume = 2
+fonkMusic.Parent = SoundService
+
+task.spawn(function()
+    local rawFonkUrl = "https://nmuz.net/load/35e7d20a1c23c16c.mp3"
+    local audioFile = "decay_mutilator_slowed.mp3"
+
+    if type(getcustomasset) ~= "function" or type(writefile) ~= "function" or type(isfile) ~= "function" then
+        warn("[DECAY] Этот executor не поддерживает загрузку MP3 через getcustomasset/writefile/isfile.")
+        return
+    end
+
+    local ok, result = pcall(function()
+        -- Берём актуальный MP3 по прямой ссылке и сохраняем в папке executor-а.
+        local audioData = game:HttpGet(rawFonkUrl)
+        assert(type(audioData) == "string" and #audioData > 1000, "Сервер не вернул MP3-файл")
+        assert(not string.find(string.lower(string.sub(audioData, 1, 200)), "<html", 1, true), "Вместо MP3 пришла HTML-страница")
+        writefile(audioFile, audioData)
+        return getcustomasset(audioFile)
+    end)
+
+    if ok and type(result) == "string" and result ~= "" then
+        fonkMusic.SoundId = result
+        fonkSoundReady = true
+        if fonkMusicEnabled then
+            fonkMusic.Looped = true
+            fonkMusic:Play()
+        end
+    else
+        warn("[DECAY] Не удалось загрузить MUTILATOR MP3: " .. tostring(result))
+    end
+end)
+
 -- ==================== ЛОКАЛЬНЫЙ ЗВУК РЯДОМ ПРИ СМЕРТИ ИГРОКА ====================
 -- Звук создаётся в SoundService на клиенте: другие игроки его не слышат.
 local nearbyDeathSoundEnabled = true
@@ -224,7 +277,7 @@ local Window = Rayfield:CreateWindow({
     Name = "free decay",
     Icon = 0,
     LoadingTitle = "Загрузка...",
-    LoadingSubtitle = "by AI",
+    LoadingSubtitle = "by bytetixi.lua",
     ShowText = "free decay",
     Theme = "Ocean",
     ConfigurationSaving = { Enabled = false }
@@ -255,6 +308,135 @@ TabAim:CreateToggle({Name = "Включить Aimbot (ПКМ)", CurrentValue = f
         lockedAimTarget = nil
     end
 end})
+TabAim:CreateToggle({Name = "Добавить мобильную Aim-кнопку", CurrentValue = false, Flag = "MobileAimButton", Callback = function(v)
+    mobileAimOptionEnabled = v
+    mobileAimActive = false
+    mobileAimHasBeenUsed = false
+    mobileAimTarget = nil
+
+    if mobileAimGui then
+        pcall(function() mobileAimGui:Destroy() end)
+        mobileAimGui = nil
+        mobileAimButton = nil
+    end
+
+    local currentPlayerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    if not currentPlayerGui then
+        currentPlayerGui = LocalPlayer:WaitForChild("PlayerGui", 5)
+    end
+
+    if v and currentPlayerGui then
+        local oldGui = currentPlayerGui:FindFirstChild("DECAY_MobileAim")
+        if oldGui then
+            oldGui:Destroy()
+        end
+
+        -- Не используем TouchEnabled как условие: некоторые executor-ы
+        -- на телефонах возвращают false, и кнопка не создаётся.
+        local gui = Instance.new("ScreenGui")
+        gui.Name = "DECAY_MobileAim"
+        gui.ResetOnSpawn = false
+        gui.IgnoreGuiInset = true
+        gui.DisplayOrder = 10000
+        gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+        gui.Enabled = true
+        gui.Parent = currentPlayerGui
+
+        local button = Instance.new("TextButton")
+        button.Name = "AimButton"
+        button.Size = UDim2.fromOffset(58, 58)
+        button.AnchorPoint = Vector2.new(1, 1)
+        button.Position = UDim2.new(1, -22, 1, -155)
+        button.BackgroundColor3 = Color3.fromRGB(75, 105, 145)
+        button.BackgroundTransparency = 0.12
+        button.BorderSizePixel = 0
+        button.Text = "AIM"
+        button.TextColor3 = Color3.fromRGB(255, 255, 255)
+        button.TextSize = 15
+        button.Font = Enum.Font.GothamBold
+        button.AutoButtonColor = true
+        button.Active = true
+        button.Selectable = true
+        button.Visible = true
+        button.ZIndex = 10001
+        button.Parent = gui
+
+        local corner = Instance.new("UICorner")
+        corner.CornerRadius = UDim.new(1, 0)
+        corner.Parent = button
+
+        local stroke = Instance.new("UIStroke")
+        stroke.Thickness = 2
+        stroke.Transparency = 0.08
+        stroke.Color = Color3.fromRGB(235, 235, 235)
+        stroke.Parent = button
+
+        local function refreshMobileAimButton()
+            if not button or not button.Parent then return end
+            if mobileAimActive then
+                button.BackgroundColor3 = Color3.fromRGB(45, 170, 85)
+            elseif mobileAimHasBeenUsed then
+                button.BackgroundColor3 = Color3.fromRGB(190, 55, 55)
+            else
+                button.BackgroundColor3 = Color3.fromRGB(75, 105, 145)
+            end
+        end
+
+        button.Activated:Connect(function()
+            if not mobileAimOptionEnabled or freecamEnabled then
+                return
+            end
+
+            if mobileAimActive then
+                mobileAimActive = false
+                mobileAimTarget = nil
+                mobileAimHasBeenUsed = true
+                refreshMobileAimButton()
+                return
+            end
+
+            mobileAimHasBeenUsed = true
+            local currentCamera = workspace.CurrentCamera
+            if not currentCamera then
+                refreshMobileAimButton()
+                return
+            end
+
+            -- Захват игрока, ближайшего к центру экрана.
+            local center = Vector2.new(currentCamera.ViewportSize.X / 2, currentCamera.ViewportSize.Y / 2)
+            local bestDistance = aimFov
+            local selectedTarget = nil
+
+            for _, candidate in ipairs(Players:GetPlayers()) do
+                if candidate ~= LocalPlayer and candidate.Character then
+                    local head = candidate.Character:FindFirstChild("Head")
+                    local hum = candidate.Character:FindFirstChildOfClass("Humanoid")
+                    if head and hum and hum.Health > 0
+                        and not (ignoreFriends and isFriend(candidate))
+                        and not (ignoreTeam and isTeammate(candidate)) then
+                        local point, onScreen = currentCamera:WorldToViewportPoint(head.Position)
+                        if onScreen and point.Z > 0 then
+                            local distance = (Vector2.new(point.X, point.Y) - center).Magnitude
+                            if distance < bestDistance then
+                                bestDistance = distance
+                                selectedTarget = candidate
+                            end
+                        end
+                    end
+                end
+            end
+
+            mobileAimTarget = selectedTarget
+            mobileAimActive = selectedTarget ~= nil
+            refreshMobileAimButton()
+        end)
+
+        mobileAimGui = gui
+        mobileAimButton = button
+        refreshMobileAimButton()
+    end
+end})
+
 TabAim:CreateToggle({Name = "Игнорировать Друзей", CurrentValue = true, Flag = "IgnoreFriends", Callback = function(v)
     ignoreFriends = v
 end})
@@ -406,12 +588,35 @@ end})
 TabBee:CreateSlider({Name = "Громкость песни", Range = {0, 5}, Increment = 0.1, Suffix = "", CurrentValue = 3, Flag = "BeeVol", Callback = function(v)
     beeMusic.Volume = v
 end})
+TabBee:CreateToggle({Name = "☠️ Фонк MUTILATOR — бесконечно", CurrentValue = false, Flag = "FonkMusicToggle", Callback = function(v)
+    fonkMusicEnabled = v
+    if v then
+        fonkMusic.Looped = true
+        if fonkSoundReady then
+            fonkMusic:Play()
+        else
+            pcall(function()
+                Rayfield:Notify({Title = "DECAY", Content = "Не удалось загрузить MP3. Проверь поддержку HttpGet/writefile/getcustomasset и доступность ссылки.", Duration = 6})
+            end)
+        end
+    else
+        fonkMusic:Stop()
+        fonkMusic.TimePosition = 0
+    end
+end})
+TabBee:CreateSlider({Name = "Громкость фонка", Range = {0, 5}, Increment = 0.1, Suffix = "", CurrentValue = 2, Flag = "FonkMusicVolume", Callback = function(v)
+    fonkMusic.Volume = v
+end})
+TabBee:CreateLabel("MUTILATOR MP3 | повтор без конца | звук только тебе")
 TabBee:CreateToggle({Name = "Звук при смерти игрока рядом (до 500 м)", CurrentValue = true, Flag = "NearbyDeathSoundToggle", Callback = function(v)
     nearbyDeathSoundEnabled = v
 end})
 TabBee:CreateSlider({Name = "Громкость звука смерти", Range = {0, 5}, Increment = 0.1, Suffix = "", CurrentValue = 2, Flag = "NearbyDeathSoundVolume", Callback = function(v)
     nearbyDeathSound.Volume = v
 end})
+
+-- Фонк загружается по прямой MP3-ссылке и воспроизводится локально через SoundService;
+-- браузер и Apple Music не открываются.
 
 -- ==================== ВИЗУАЛ ====================
 task.spawn(function()
@@ -438,7 +643,7 @@ task.spawn(function()
 end)
 
 -- ==================== ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ====================
-local function isFriend(player)
+isFriend = function(player)
     if not player or player == LocalPlayer then return false end
     local success, result = pcall(function()
         return LocalPlayer:IsFriendsWith(player.UserId)
@@ -446,7 +651,7 @@ local function isFriend(player)
     return success and result
 end
 
-local function isTeammate(player)
+isTeammate = function(player)
     if not player or player == LocalPlayer then return false end
     return player.Team ~= nil and LocalPlayer.Team ~= nil and player.Team == LocalPlayer.Team
 end
@@ -739,7 +944,7 @@ RunService.RenderStepped:Connect(function(dt)
     end
 end)
 
--- Фиксация цели
+-- ПК: фиксация цели на время удержания ПКМ. Мобильная Aim работает отдельно.
 UserInputService.InputBegan:Connect(function(input, processed)
     if processed or input.UserInputType ~= Enum.UserInputType.MouseButton2 or not aimbotEnabled or freecamEnabled then
         return
@@ -773,6 +978,33 @@ UserInputService.InputEnded:Connect(function(input)
         aimButtonHeld = false
         lockedAimTarget = nil
         lastTriggerClick = 0
+    end
+end)
+
+-- Сбрасываем мобильную фиксацию, если цель вышла или больше недоступна.
+local function clearMobileAimTarget()
+    mobileAimTarget = nil
+    mobileAimActive = false
+    mobileAimHasBeenUsed = true
+    if mobileAimButton and mobileAimButton.Parent then
+        mobileAimButton.BackgroundColor3 = Color3.fromRGB(190, 55, 55)
+    end
+end
+
+Players.PlayerRemoving:Connect(function(player)
+    if mobileAimTarget == player then
+        clearMobileAimTarget()
+    end
+end)
+
+-- Сброс мобильной фиксации, если цель умерла, потеряла Head или сменила персонажа.
+RunService.Heartbeat:Connect(function()
+    if not mobileAimActive or not mobileAimTarget then return end
+    local character = mobileAimTarget.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    local head = character and character:FindFirstChild("Head")
+    if not character or not humanoid or humanoid.Health <= 0 or not head then
+        clearMobileAimTarget()
     end
 end)
 
@@ -924,7 +1156,9 @@ RunService.RenderStepped:Connect(function(dt)
                 esp.NameBillboard.MaxDistance = 0
                 esp.NameBillboard.Enabled = true
 
-                if aimbotEnabled and aimButtonHeld and lockedAimTarget == player and head and not isSleeping and not freecamEnabled then
+                local pcAimActive = aimbotEnabled and aimButtonHeld and lockedAimTarget == player
+                local phoneAimActive = mobileAimActive and mobileAimTarget == player
+                if (pcAimActive or phoneAimActive) and head and not isSleeping and not freecamEnabled then
                     local targetCFrame = CFrame.lookAt(Camera.CFrame.Position, head.Position)
                     if aimSmoothness > 1 then
                         Camera.CFrame = Camera.CFrame:Lerp(targetCFrame, 1 / (aimSmoothness * 1.5))
