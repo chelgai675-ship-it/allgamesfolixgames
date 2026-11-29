@@ -42,6 +42,9 @@ local isFriend, isTeammate
 local mobileAimTarget = nil
 local mobileAimGui = nil
 local mobileAimButton = nil
+local mobileFreecamOptionEnabled = false
+local mobileFreecamGui = nil
+local mobileFreecamButton = nil
 local aimSmoothness = 1
 local aimFov = 150
 local espPlayers = true
@@ -81,6 +84,8 @@ local freecamEnabled = false
 local freecamSpeed = 100
 local freecamSensitivity = 0.005
 local freecamCFrame = nil
+local freecamTouchDelta = Vector2.zero
+local freecamMobileControls = nil
 
 -- Фиксирует персонажа на месте, пока свободная камера активна.
 -- Исходные параметры сохраняются и восстанавливаются при выключении Freecam.
@@ -347,7 +352,7 @@ TabAim:CreateToggle({Name = "Добавить мобильную Aim-кнопк�
         button.Size = UDim2.fromOffset(58, 58)
         button.AnchorPoint = Vector2.new(1, 1)
         button.Position = UDim2.new(1, -22, 1, -155)
-        button.BackgroundColor3 = Color3.fromRGB(75, 105, 145)
+        button.BackgroundColor3 = Color3.fromRGB(190, 55, 55)
         button.BackgroundTransparency = 0.12
         button.BorderSizePixel = 0
         button.Text = "AIM"
@@ -378,7 +383,7 @@ TabAim:CreateToggle({Name = "Добавить мобильную Aim-кнопк�
             elseif mobileAimHasBeenUsed then
                 button.BackgroundColor3 = Color3.fromRGB(190, 55, 55)
             else
-                button.BackgroundColor3 = Color3.fromRGB(75, 105, 145)
+                button.BackgroundColor3 = Color3.fromRGB(190, 55, 55)
             end
         end
 
@@ -555,6 +560,16 @@ freecamToggle = TabCam:CreateToggle({Name = "Freecam / Камера (B)", Curren
     if freecamEnabled then
         freecamCFrame = Camera.CFrame
         freezeCharacterForFreecam()
+        if not freecamMobileControls then
+            pcall(function()
+                local playerScripts = LocalPlayer:WaitForChild("PlayerScripts", 5)
+                local moduleScript = playerScripts and playerScripts:WaitForChild("PlayerModule", 5)
+                if moduleScript then
+                    local playerModule = require(moduleScript)
+                    freecamMobileControls = playerModule:GetControls()
+                end
+            end)
+        end
     else
         restoreCharacterAfterFreecam()
         Camera.CameraType = Enum.CameraType.Custom
@@ -567,6 +582,77 @@ freecamToggle = TabCam:CreateToggle({Name = "Freecam / Камера (B)", Curren
         end
     end
 end})
+-- Мобильная кнопка Freecam включается отдельной настройкой, как Aim-кнопка.
+local function setMobileFreecamButtonEnabled(enabled)
+    mobileFreecamOptionEnabled = enabled
+
+    if mobileFreecamGui then
+        pcall(function() mobileFreecamGui:Destroy() end)
+        mobileFreecamGui = nil
+        mobileFreecamButton = nil
+    end
+
+    if not enabled then return end
+
+    local currentPlayerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        or LocalPlayer:WaitForChild("PlayerGui", 5)
+    if not currentPlayerGui then return end
+
+    local oldGui = currentPlayerGui:FindFirstChild("DECAY_FreecamButton")
+    if oldGui then oldGui:Destroy() end
+
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "DECAY_FreecamButton"
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.DisplayOrder = 10001
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    gui.Parent = currentPlayerGui
+
+    local button = Instance.new("TextButton")
+    button.Name = "FreecamButton"
+    button.Size = UDim2.fromOffset(58, 58)
+    button.AnchorPoint = Vector2.new(1, 1)
+    button.Position = UDim2.new(1, -22, 1, -230)
+    button.BackgroundColor3 = Color3.fromRGB(35, 105, 145)
+    button.BackgroundTransparency = 0.12
+    button.BorderSizePixel = 0
+    button.Text = "FREECAM"
+    button.TextColor3 = Color3.new(1, 1, 1)
+    button.TextScaled = true
+    button.Font = Enum.Font.GothamBold
+    button.AutoButtonColor = true
+    button.Active = true
+    button.Selectable = true
+    button.ZIndex = 10002
+    button.Parent = gui
+
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(1, 0)
+    corner.Parent = button
+
+    button.Activated:Connect(function()
+        if freecamToggle then
+            freecamToggle:Set(not freecamEnabled)
+        end
+    end)
+
+    RunService.RenderStepped:Connect(function()
+        if button.Parent then
+            button.BackgroundColor3 = freecamEnabled
+                and Color3.fromRGB(35, 165, 105)
+                or Color3.fromRGB(35, 105, 145)
+        end
+    end)
+
+    mobileFreecamGui = gui
+    mobileFreecamButton = button
+end
+
+TabCam:CreateToggle({Name = "Добавить мобильную Freecam-кнопку", CurrentValue = false, Flag = "MobileFreecamButton", Callback = function(v)
+    setMobileFreecamButtonEnabled(v)
+end})
+
 TabCam:CreateSlider({Name = "Скорость полета", Range = {10, 300}, Increment = 5, Suffix = "", CurrentValue = 100, Flag = "FreecamSpeed", Callback = function(v)
     freecamSpeed = v
 end})
@@ -869,6 +955,16 @@ LocalPlayer:GetPropertyChangedSignal("CameraMode"):Connect(function()
     end
 end)
 
+-- На телефоне свайп справа вращает свободную камеру; левая зона остаётся джойстику Roblox.
+UserInputService.InputChanged:Connect(function(input, processed)
+    if freecamEnabled and input.UserInputType == Enum.UserInputType.Touch then
+        local viewport = Camera.ViewportSize
+        if input.Position.X >= viewport.X * 0.45 then
+            freecamTouchDelta += Vector2.new(input.Delta.X, input.Delta.Y)
+        end
+    end
+end)
+
 UserInputService.InputBegan:Connect(function(input, processed)
     if processed then return end
     if input.UserInputType == Enum.UserInputType.Keyboard then
@@ -921,10 +1017,13 @@ RunService.RenderStepped:Connect(function(dt)
         Camera.CameraType = Enum.CameraType.Scriptable
         Camera.CameraSubject = nil
         local mouseDelta = UserInputService:GetMouseDelta()
-        if mouseDelta.Magnitude > 0 then
+        local touchDelta = freecamTouchDelta
+        freecamTouchDelta = Vector2.zero
+        local lookDelta = mouseDelta + touchDelta
+        if lookDelta.Magnitude > 0 then
             freecamCFrame = freecamCFrame
-                * CFrame.Angles(0, -mouseDelta.X * freecamSensitivity, 0)
-                * CFrame.Angles(-mouseDelta.Y * freecamSensitivity, 0, 0)
+                * CFrame.Angles(0, -lookDelta.X * freecamSensitivity, 0)
+                * CFrame.Angles(-lookDelta.Y * freecamSensitivity, 0, 0)
         end
         local moveDir = Vector3.zero
         if UserInputService:IsKeyDown(Enum.KeyCode.W) then moveDir += freecamCFrame.LookVector end
@@ -933,6 +1032,21 @@ RunService.RenderStepped:Connect(function(dt)
         if UserInputService:IsKeyDown(Enum.KeyCode.D) then moveDir += freecamCFrame.RightVector end
         if UserInputService:IsKeyDown(Enum.KeyCode.Space) then moveDir += Vector3.yAxis end
         if UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) then moveDir -= Vector3.yAxis end
+
+        -- Берём направление стандартного мобильного джойстика через Humanoid.MoveDirection.
+        -- Персонаж остаётся зафиксированным, а его ввод управляет только свободной камерой.
+        -- Читаем ввод штатного экранного джойстика Roblox даже при
+        -- зафиксированном персонаже: Humanoid.MoveDirection здесь всегда пустой.
+        if freecamMobileControls then
+            local moveOk, moveVector = pcall(function()
+                return freecamMobileControls:GetMoveVector()
+            end)
+            if moveOk and typeof(moveVector) == "Vector3" and moveVector.Magnitude > 0 then
+                moveDir += freecamCFrame.RightVector * moveVector.X
+                moveDir += freecamCFrame.LookVector * (-moveVector.Z)
+            end
+        end
+
         if moveDir.Magnitude > 0 then
             freecamCFrame = freecamCFrame + moveDir.Unit * dt * freecamSpeed
         end
